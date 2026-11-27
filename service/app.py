@@ -57,14 +57,7 @@ except ImportError:
 MODEL_NAME = config.get("MODEL_NAME", "baseline_const")
 
 
-def load_predictor(name):
-    """Возвращает predict(X) по имени модели из predict.py или пути к .pkl."""
-    if name in prediction_models.MODELS:
-        return prediction_models.MODELS[name]
-    return joblib.load(name).predict
-
-
-app.config["predict"] = load_predictor(MODEL_NAME)
+app.config["predictor"] = prediction_models.MODELS[MODEL_NAME]
 
 
 # Маршрут для отображения формы
@@ -103,7 +96,8 @@ def process_numbers():
     }
     row = [features[name] for name in prediction_models.FEATURES]
     try:
-        price = int(app.config["predict"]([row])[0])
+        price = app.config["predictor"]([row])[0]
+        price = int(price)
     except NotImplementedError as exc:
         app.logger.error(f"Model error: {exc}")
         return {"status": "error", "data": str(exc)}, 501
@@ -122,6 +116,6 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    app.config["predict"] = load_predictor(args.model)
+    app.config["predictor"] = prediction_models.get_predictor(MODEL_NAME)
     app.logger.info(f"Use model: {args.model}")
-    app.run(debug=True)
+    app.run(debug=True, port=5500)
