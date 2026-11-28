@@ -162,7 +162,8 @@ def train():
         fitted_pipe = model.regressor_ if PARAMS["log_target"] else model
         reg = fitted_pipe.named_steps["regressor"]
         if hasattr(reg, "coef_"):
-            coefs = dict(zip(FEATURE_COLS, map(float, reg.coef_)))
+            coefs = dict(zip(
+                FEATURE_COLS, map(float, reg.coef_), strict=False))
             mlflow.log_dict(coefs, "coefficients.json")
             print("Коэффициенты (на стандартизованных признаках):", coefs)
 
@@ -199,7 +200,9 @@ def train():
             mlflow.log_artifact(pred_path, artifact_path="predictions")
 
         print(f"\nMLflow run_id: {run.info.run_id}")
-        print(f"Модель '{REGISTERED_MODEL_NAME}' v{version} зарегистрирована с тегом/алиасом '{CHAMPION_TAG}'.")
+        print(f"""Модель '{REGISTERED_MODEL_NAME}'
+        v{version}
+        зарегистрирована с тегом/алиасом '{CHAMPION_TAG}'.""")
 
 
 if __name__ == "__main__":
