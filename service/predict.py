@@ -106,7 +106,7 @@ def _load_champion_from_mlflow():
 
     def predictor(X):
         df = pd.DataFrame(X, columns=FEATURES)
-        
+
         # Приводим типы строго под схему модели в MLflow
         df["total_meters"] = df["total_meters"].astype("float64")
         df["floors_count"] = df["floors_count"].astype("int64")

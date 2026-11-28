@@ -109,7 +109,7 @@ def process_excel_file(path: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main(folder: str, out_dir: str = "features", 
+def main(folder: str, out_dir: str = "features",
          out_name: str = "raw_features.csv"):
     files = glob.glob(os.path.join(folder, "*.xls*"))
     if not files:
@@ -150,4 +150,3 @@ def main(folder: str, out_dir: str = "features",
 
 if __name__ == "__main__":
     main(folder="./data", out_dir="./features")
-    
