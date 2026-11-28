@@ -109,7 +109,8 @@ def process_excel_file(path: str) -> pd.DataFrame:
     return pd.DataFrame(rows)
 
 
-def main(folder: str, out_dir: str = "features", out_name: str = "all_features.csv"):
+def main(folder: str, out_dir: str = "features", 
+         out_name: str = "raw_features.csv"):
     files = glob.glob(os.path.join(folder, "*.xls*"))
     if not files:
         print(f"В папке '{folder}' не найдено Excel-файлов.")

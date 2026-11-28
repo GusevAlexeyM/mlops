@@ -1,6 +1,6 @@
 """
-train_linear.py — обучение линейной регрессии на фичах из all_features.csv
-с автоматическим трекингом экспериментов в MLflow.
+train_linear.py — обучение линейной регрессии на подготовленных 7 фичах
+с автоматическим трекингом экспериментов в MLflow и назначением champion.
 """
 
 import os
@@ -8,8 +8,10 @@ import tempfile
 
 import mlflow
 import mlflow.sklearn
+from mlflow.tracking import MlflowClient
 import numpy as np
 import pandas as pd
+from sklearn.compose import TransformedTargetRegressor
 from sklearn.linear_model import LinearRegression, Ridge
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
@@ -18,38 +20,52 @@ from sklearn.preprocessing import StandardScaler
 
 
 # ----------------------------- Конфигурация -----------------------------
-DATA_PATH = "features/all_features.csv"
+DATA_PATH = "features/train_features.csv"
 TARGET_COL = "price"
 
-# Признаки, которые реально есть в CSV (id / source_file — не признаки)
-FEATURE_COLS = ["rooms", "area", "floor", "total_floors"]
+# Подготовленные признаки (порядок строго как в service/predict.py)
+FEATURE_COLS = [
+    "total_meters",
+    "floors_count",
+    "rooms_1",
+    "rooms_2",
+    "rooms_3",
+    "first_floor",
+    "last_floor",
+]
 
-# Гиперпараметры (для Ridge; для чистого LinearRegression игнорируются)
 PARAMS = {
     "model": "ridge",          # "linear" | "ridge"
     "alpha": 100,              # только для ridge
     "test_size": 0.2,
     "random_state": 42,
-    "log_target": True,        # обучать на log(price) — цена скошена вправо
+    "log_target": True,        # обучать на log1p(price), предсказывать в рублях
 }
 
 EXPERIMENT_NAME = "domclick_price_regression"
+REGISTERED_MODEL_NAME = "LinReg"
+CHAMPION_TAG = "champion"
+MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://localhost:5000")
 
 
 # ----------------------------- Загрузка данных -----------------------------
 def load_data(path: str) -> pd.DataFrame:
     if not os.path.exists(path):
-        raise FileNotFoundError(f"Не найден файл с фичами: {path}. Сначала запусти парсер.")
+        raise FileNotFoundError(f"Не найден файл с фичами: {path}")
 
     df = pd.read_csv(path)
     print(f"Загружено строк: {len(df)}")
     print(f"Колонки: {list(df.columns)}")
 
-    # Оставляем только нужные колонки и чистим пропуски/выбросы
+    missing = set(FEATURE_COLS + [TARGET_COL]) - set(df.columns)
+    if missing:
+        raise ValueError(f"В CSV отсутствуют колонки: {missing}")
+
     df = df[FEATURE_COLS + [TARGET_COL]].copy()
     before = len(df)
     df = df.dropna()
-    df = df[(df[TARGET_COL] > 0) & (df["area"] > 0) & (df["rooms"] >= 0)]
+    df = df[(df[TARGET_COL] > 0) & (df["total_meters"] > 0) & (df["floors_count"] >= 1)]
+
     # Отсекаем явные выбросы по цене (1%–99% квантили)
     q_low, q_high = df[TARGET_COL].quantile([0.01, 0.99])
     df = df[(df[TARGET_COL] >= q_low) & (df[TARGET_COL] <= q_high)]
@@ -58,20 +74,36 @@ def load_data(path: str) -> pd.DataFrame:
     if len(df) < 50:
         raise ValueError("Слишком мало данных для обучения (<50 строк).")
 
+    # Выравниваем типы данных под то, что присылает Flask-сервис
+    df["total_meters"] = df["total_meters"].astype("float64")
+    df["floors_count"] = df["floors_count"].astype("int64")
+    for col in ("rooms_1", "rooms_2", "rooms_3"):
+        df[col] = df[col].astype("int64")
+    for col in ("first_floor", "last_floor"):
+        df[col] = df[col].astype(bool)
+
     return df
 
 
 # ----------------------------- Модель -----------------------------
-def build_model(params: dict) -> Pipeline:
+def build_model(params: dict):
     if params["model"] == "ridge":
         reg = Ridge(alpha=params["alpha"], random_state=params["random_state"])
     else:
         reg = LinearRegression()
 
-    return Pipeline([
+    pipe = Pipeline([
         ("scaler", StandardScaler()),
         ("regressor", reg),
     ])
+
+    if params["log_target"]:
+        return TransformedTargetRegressor(
+            regressor=pipe,
+            func=np.log1p,
+            inverse_func=np.expm1,
+        )
+    return pipe
 
 
 # ----------------------------- Метрики -----------------------------
@@ -85,15 +117,12 @@ def evaluate(y_true, y_pred) -> dict:
 
 # ----------------------------- Обучение -----------------------------
 def train():
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     mlflow.set_experiment(EXPERIMENT_NAME)
 
     df = load_data(DATA_PATH)
     X = df[FEATURE_COLS]
-    y = df[TARGET_COL]
-
-    y_train_raw = y
-    if PARAMS["log_target"]:
-        y = np.log1p(y)
+    y = df[TARGET_COL].astype("float64")
 
     X_train, X_test, y_train, y_test = train_test_split(
         X, y,
@@ -103,8 +132,7 @@ def train():
 
     model = build_model(PARAMS)
 
-    with mlflow.start_run(run_name=f"{PARAMS['model']}_alpha={PARAMS['alpha']}"):
-        # Логируем параметры
+    with mlflow.start_run(run_name=f"{PARAMS['model']}_alpha={PARAMS['alpha']}") as run:
         mlflow.log_params({
             "model": PARAMS["model"],
             "alpha": PARAMS["alpha"],
@@ -117,22 +145,13 @@ def train():
             "features": ",".join(FEATURE_COLS),
         })
 
-        # Обучение
         model.fit(X_train, y_train)
 
-        # Предсказания (возвращаем в исходный масштаб цены)
         y_pred_train = model.predict(X_train)
         y_pred_test = model.predict(X_test)
-        if PARAMS["log_target"]:
-            y_pred_train = np.expm1(y_pred_train)
-            y_pred_test = np.expm1(y_pred_test)
-            y_train_eval = np.expm1(y_train)
-            y_test_eval = np.expm1(y_test)
-        else:
-            y_train_eval, y_test_eval = y_train, y_test
 
-        train_metrics = evaluate(y_train_eval, y_pred_train)
-        test_metrics = evaluate(y_test_eval, y_pred_test)
+        train_metrics = evaluate(y_train, y_pred_train)
+        test_metrics = evaluate(y_test, y_pred_test)
 
         mlflow.log_metrics({f"train_{k}": v for k, v in train_metrics.items()})
         mlflow.log_metrics({f"test_{k}": v for k, v in test_metrics.items()})
@@ -140,34 +159,47 @@ def train():
         print("\nМетрики на train:", train_metrics)
         print("Метрики на test: ", test_metrics)
 
-        # Важность признаков (для линейной модели — коэффициенты)
-        reg = model.named_steps["regressor"]
+        fitted_pipe = model.regressor_ if PARAMS["log_target"] else model
+        reg = fitted_pipe.named_steps["regressor"]
         if hasattr(reg, "coef_"):
             coefs = dict(zip(FEATURE_COLS, map(float, reg.coef_)))
             mlflow.log_dict(coefs, "coefficients.json")
             print("Коэффициенты (на стандартизованных признаках):", coefs)
 
-        # Логируем модель (со схемой входных данных)
-        mlflow.sklearn.log_model(
+        model_info = mlflow.sklearn.log_model(
             sk_model=model,
             artifact_path="model",
             input_example=X_test.head(3),
+            registered_model_name=REGISTERED_MODEL_NAME,
         )
 
-        # Сохраняем предсказания как артефакт
+        # Назначаем новой версии алиас и тег champion
+        client = MlflowClient()
+        version = model_info.registered_model_version
+        client.set_registered_model_alias(
+            name=REGISTERED_MODEL_NAME,
+            alias=CHAMPION_TAG,
+            version=version,
+        )
+        client.set_model_version_tag(
+            name=REGISTERED_MODEL_NAME,
+            version=version,
+            key="stage",
+            value=CHAMPION_TAG,
+        )
+
         with tempfile.TemporaryDirectory() as tmp:
             pred_path = os.path.join(tmp, "test_predictions.csv")
             pd.DataFrame({
                 **{c: X_test[c].values for c in FEATURE_COLS},
-                "y_true": y_test_eval.values,
+                "y_true": y_test.values,
                 "y_pred": y_pred_test,
-                "abs_error": np.abs(y_test_eval.values - y_pred_test),
+                "abs_error": np.abs(y_test.values - y_pred_test),
             }).to_csv(pred_path, index=False)
             mlflow.log_artifact(pred_path, artifact_path="predictions")
 
-        run_id = mlflow.active_run().info.run_id
-        print(f"\nMLflow run_id: {run_id}")
-        print("Запустить UI: mlflow ui --host 127.0.0.1 --port 5000")
+        print(f"\nMLflow run_id: {run.info.run_id}")
+        print(f"Модель '{REGISTERED_MODEL_NAME}' v{version} зарегистрирована с тегом/алиасом '{CHAMPION_TAG}'.")
 
 
 if __name__ == "__main__":
