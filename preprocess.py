@@ -112,9 +112,11 @@ def process_excel_file(path: str) -> pd.DataFrame:
 
 
 def main(folder: str, out_dir: str = "features",
-         out_name: str = "raw_features.csv"):
+         out_name: str = "raw_features.csv", *, strict: bool = False):
     files = sorted(glob.glob(os.path.join(folder, "*.xls*")))
     if not files:
+        if strict:
+            raise FileNotFoundError(f"В папке '{folder}' не найдено Excel-файлов.")
         print(f"В папке '{folder}' не найдено Excel-файлов.")
         return
 
@@ -125,10 +127,14 @@ def main(folder: str, out_dir: str = "features",
         print(f"Обработка: {f}")
         try:
             df = process_excel_file(f)
+            if strict and df.empty:
+                raise ValueError("не найдено объявлений")
             print(f"  → извлечено записей: {len(df)}")
             if not df.empty:
                 all_frames.append(df)
         except Exception as e:
+            if strict:
+                raise ValueError(f"Не удалось обработать '{f}': {e}") from e
             print(f"  ⚠ ошибка: {e}")
 
     if not all_frames:

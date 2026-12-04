@@ -1,8 +1,10 @@
 """Обучение модели на выгрузках Домклика с трекингом в MLflow."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 
@@ -19,9 +21,9 @@ from sklearn.model_selection import GridSearchCV, GroupKFold, GroupShuffleSplit,
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
+from preprocess import main as preprocess_data
 from service.predict import FEATURES, baseline_const
 
-DATA_PATH = os.getenv("TRAIN_DATA_PATH", "features/raw_features.csv")
 TARGET_COL = "price"
 FEATURE_COLS = list(FEATURES)
 RAW_FEATURE_COLS = {"area", "total_floors", "rooms", "floor"}
@@ -41,7 +43,7 @@ MLFLOW_TRACKING_URI = os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5001")
 
 
 # ----------------------------- Загрузка данных -----------------------------
-def load_data(path: str) -> pd.DataFrame:
+def load_data(path: str | Path) -> pd.DataFrame:
     if not os.path.exists(path):
         raise FileNotFoundError(f"Не найден CSV: {path}. Сначала запустите python preprocess.py.")
 
@@ -149,25 +151,39 @@ def fit_model(X_train, y_train, groups):
     return search.best_estimator_, search.best_params_[alpha_key], {"cv_mae": -search.best_score_}
 
 
-def log_data_version(path: str):
-    revision = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
-    if revision.returncode == 0:
-        mlflow.set_tag("git_commit", revision.stdout.strip())
+def checked_dvc_hash() -> str:
+    status = subprocess.run(
+        ["dvc", "status", "--json", "data.dvc"], stdout=subprocess.PIPE, text=True, check=True,
+    )
+    if json.loads(status.stdout):
+        raise ValueError("Каталог data/ отличается от data.dvc. Восстановите нужную версию через DVC.")
 
-    dvc_file = Path("data.dvc")
-    if dvc_file.is_file():
-        data_version = yaml.safe_load(dvc_file.read_text(encoding="utf-8"))["outs"][0]["md5"]
-        mlflow.log_param("repository_data_dvc_hash", data_version)
+    return yaml.safe_load(Path("data.dvc").read_text(encoding="utf-8"))["outs"][0]["md5"]
 
-    with open(path, "rb") as csv:
-        mlflow.log_param("training_csv_sha256", hashlib.file_digest(csv, "sha256").hexdigest())
+
+def load_training_data(csv_source: str | Path | None):
+    with tempfile.TemporaryDirectory() as tmp:
+        csv_path = Path(tmp) / "raw_features.csv"
+        if csv_source:
+            shutil.copyfile(csv_source, csv_path)
+            data_params = {"training_data_source": "external_csv"}
+        else:
+            dvc_hash = checked_dvc_hash()
+            preprocess_data(folder="data", out_dir=tmp, out_name=csv_path.name, strict=True)
+            if checked_dvc_hash() != dvc_hash:
+                raise ValueError("Версия данных изменилась во время подготовки CSV. Повторите запуск.")
+            data_params = {"training_data_source": "dvc", "source_dvc_hash": dvc_hash}
+
+        with csv_path.open("rb") as csv:
+            data_params["training_csv_sha256"] = hashlib.file_digest(csv, "sha256").hexdigest()
+        return load_data(csv_path), data_params
 
 
 def train():
+    df, data_params = load_training_data(os.getenv("TRAIN_DATA_PATH"))
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     mlflow.set_experiment(EXPERIMENT_NAME)
 
-    df = load_data(DATA_PATH)
     train_df, test_df, groups, split_strategy = split_data(df)
     X_train, X_test = train_df[FEATURE_COLS], test_df[FEATURE_COLS]
     y_train, y_test = train_df[TARGET_COL].astype("float64"), test_df[TARGET_COL].astype("float64")
@@ -185,8 +201,11 @@ def train():
             "n_train": len(X_train),
             "n_test": len(X_test),
             "features": ",".join(FEATURE_COLS),
+            **data_params,
         })
-        log_data_version(DATA_PATH)
+        revision = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
+        if revision.returncode == 0:
+            mlflow.set_tag("git_commit", revision.stdout.strip())
 
         y_pred_train = model.predict(X_train)
         y_pred_test = model.predict(X_test)
