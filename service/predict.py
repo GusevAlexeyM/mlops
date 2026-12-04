@@ -18,6 +18,11 @@ import dotenv
 import joblib
 import pandas as pd
 
+try:
+    from .monitoring import REFERENCE_ARTIFACT
+except ImportError:
+    from monitoring import REFERENCE_ARTIFACT
+
 dotenv.load_dotenv('.env.example')
 logger = logging.getLogger(__name__)
 
@@ -66,18 +71,19 @@ def _load_champion_from_mlflow():
 
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     client = MlflowClient()
-    model_uri = None
+    model_version = None
 
     # 1. Сначала проверяем алиас (например, models:/LinReg@champion)
     try:
-        mv = client.get_model_version_by_alias(MLFLOW_MODEL_NAME, CHAMPION_TAG)
-        model_uri = f"models:/{MLFLOW_MODEL_NAME}@{CHAMPION_TAG}"
-        logger.info("Найдена модель %s по алиасу @%s (v%s)", MLFLOW_MODEL_NAME, CHAMPION_TAG, mv.version)
+        model_version = client.get_model_version_by_alias(MLFLOW_MODEL_NAME, CHAMPION_TAG)
+        logger.info(
+            "Найдена модель %s по алиасу @%s (v%s)", MLFLOW_MODEL_NAME, CHAMPION_TAG, model_version.version,
+        )
     except MlflowException:
         pass
 
     # 2. Если алиаса нет — ищем среди тегов всех версий модели
-    if model_uri is None:
+    if model_version is None:
         versions = client.search_model_versions(f"name='{MLFLOW_MODEL_NAME}'")
         champion_versions = []
         for v in versions:
@@ -98,9 +104,9 @@ def _load_champion_from_mlflow():
             )
             return None
 
-        champion = max(champion_versions, key=lambda v: int(v.version))
-        model_uri = f"models:/{MLFLOW_MODEL_NAME}/{champion.version}"
+        model_version = max(champion_versions, key=lambda v: int(v.version))
 
+    model_uri = f"models:/{MLFLOW_MODEL_NAME}/{model_version.version}"
     logger.info("Загружаем champion-модель из MLflow: %s", model_uri)
     loaded = mlflow.pyfunc.load_model(model_uri)
 
@@ -116,6 +122,16 @@ def _load_champion_from_mlflow():
             df[col] = df[col].astype(bool)
 
         return loaded.predict(df)
+
+    predictor.model_version = f"{MLFLOW_MODEL_NAME} v{model_version.version}"
+    predictor.monitoring_reference = None
+    if model_version.run_id:
+        try:
+            predictor.monitoring_reference = mlflow.artifacts.load_dict(
+                f"runs:/{model_version.run_id}/{REFERENCE_ARTIFACT}",
+            )
+        except (MlflowException, OSError, ValueError):
+            logger.info("Обучающая выборка для мониторинга недоступна у %s", predictor.model_version)
 
     return predictor
 
