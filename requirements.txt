@@ -12,5 +12,5 @@ python-dotenv
 flask_httpauth 
 locust
 openpyxl 
-mlflow
+mlflow>=3,<4
 ruff

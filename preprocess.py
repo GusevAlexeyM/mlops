@@ -90,6 +90,7 @@ def process_excel_file(path: str) -> pd.DataFrame:
         print(f"  ⚠ не найдена колонка со ссылкой в {os.path.basename(path)}")
         return pd.DataFrame()
 
+    address_col = next((col for col in df.columns if df.iat[0, col].strip() == "sS4xs"), None)
     rows = []
     for _, row in df.iterrows():
         id_value = extract_id_from_url(str(row.iloc[id_col]))
@@ -104,15 +105,18 @@ def process_excel_file(path: str) -> pd.DataFrame:
         feats = extract_features_from_text(other_text)
         feats["id"] = id_value
         feats["source_file"] = os.path.basename(path)
+        feats["address"] = row.iloc[address_col] if address_col is not None else ""
         rows.append(feats)
 
     return pd.DataFrame(rows)
 
 
 def main(folder: str, out_dir: str = "features",
-         out_name: str = "raw_features.csv"):
-    files = glob.glob(os.path.join(folder, "*.xls*"))
+         out_name: str = "raw_features.csv", *, strict: bool = False):
+    files = sorted(glob.glob(os.path.join(folder, "*.xls*")))
     if not files:
+        if strict:
+            raise FileNotFoundError(f"В папке '{folder}' не найдено Excel-файлов.")
         print(f"В папке '{folder}' не найдено Excel-файлов.")
         return
 
@@ -123,10 +127,14 @@ def main(folder: str, out_dir: str = "features",
         print(f"Обработка: {f}")
         try:
             df = process_excel_file(f)
+            if strict and df.empty:
+                raise ValueError("не найдено объявлений")
             print(f"  → извлечено записей: {len(df)}")
             if not df.empty:
                 all_frames.append(df)
         except Exception as e:
+            if strict:
+                raise ValueError(f"Не удалось обработать '{f}': {e}") from e
             print(f"  ⚠ ошибка: {e}")
 
     if not all_frames:
@@ -134,7 +142,7 @@ def main(folder: str, out_dir: str = "features",
         return
 
     result = pd.concat(all_frames, ignore_index=True)
-    cols = ["id", "rooms", "area", "floor", "total_floors", "price", "source_file"]
+    cols = ["id", "rooms", "area", "floor", "total_floors", "price", "source_file", "address"]
     result = result[cols]
 
     if result["id"].notna().any():
