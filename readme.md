@@ -50,6 +50,27 @@ API endpoint доступен  по ссылке `http://127.0.0.1:5000/api/numb
 Для сбора данных используем [Instant data scraper](https://chromewebstore.google.com/detail/instant-data-scraper/ofaokhiedipichpaobibbnahnkdoiiah?pli=1)
 
 
+### Лабораторная № 2. Версионирование данных с DVC
+
+Пять исходных XLSX-выгрузок Домклика хранятся в `data/`. В Git хранится `data.dvc` с версией каталога. Содержимое `data/` хранится отдельно, в локальном DVC-хранилище `mlops-dvc-storage` рядом с репозиторием.
+
+Установите DVC в виртуальное окружение и восстановите данные из этого хранилища.
+
+```bash
+python -m pip install 'dvc>=3,<4'
+dvc pull data.dvc
+dvc status data.dvc
+```
+
+На другом компьютере положите копию `mlops-dvc-storage` рядом с клоном репозитория. Если хранилище лежит в другом месте, укажите его путь для текущей копии. Для записи через `dvc remote modify` используйте путь с латинскими символами.
+
+```bash
+dvc remote modify --local lab-storage url /path/to/mlops-dvc-storage
+dvc pull data.dvc
+```
+
+При обновлении выгрузок положите их в `data/`, выполните `dvc add data` и `dvc push data.dvc`, затем закоммитьте обновлённый `data.dvc`. Для восстановления старой версии выберите соответствующий коммит в Git и выполните `dvc pull data.dvc`.
+
 ### Признаки
 Используемые данные включают следующие характеристики:
 * Площадь жилья
