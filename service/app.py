@@ -4,8 +4,9 @@ import json
 import os
 import sqlite3
 from logging.config import dictConfig
+from time import perf_counter
 
-from flask import Flask, render_template, request
+from flask import Flask, g, render_template, request
 
 dictConfig(
     {
@@ -55,8 +56,10 @@ def verify_token(token):
 
 
 try:
+    from . import monitoring
     from . import predict as prediction_models
 except ImportError:
+    import monitoring
     import predict as prediction_models
 
 MODEL_NAME = config.get("MODEL_NAME", "baseline_const")
@@ -75,8 +78,9 @@ def get_db_connection() -> sqlite3.Connection:
 
 
 def init_db():
-    """Создает таблицу логов предсказаний в SQLite, если её еще нет."""
+    """Создает или обновляет таблицу логов предсказаний."""
     with get_db_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS prediction_logs (
@@ -87,11 +91,18 @@ def init_db():
                 raw_input TEXT NOT NULL,
                 features TEXT,
                 prediction INTEGER,
-                error TEXT
+                error TEXT,
+                http_status INTEGER,
+                duration_ms REAL,
+                model_version TEXT
             )
             """
         )
-        conn.commit()
+        columns = {column["name"] for column in conn.execute("PRAGMA table_info(prediction_logs)")}
+        new_columns = {"http_status": "INTEGER", "duration_ms": "REAL", "model_version": "TEXT"}
+        for name, sql_type in new_columns.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE prediction_logs ADD COLUMN {name} {sql_type}")
 
 
 def log_prediction(
@@ -100,13 +111,20 @@ def log_prediction(
     output_price: int | None,
     status: str,
     error: str | None = None,
+    *,
+    http_status: int | None = None,
+    duration_ms: float | None = None,
+    model_version: str | None = None,
 ):
     """Записывает вход и выход модели в SQLite."""
     with get_db_connection() as conn:
         conn.execute(
             """
-            INSERT INTO prediction_logs (timestamp, model, status, raw_input, features, prediction, error)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO prediction_logs (
+                timestamp, model, status, raw_input, features, prediction, error,
+                http_status, duration_ms, model_version
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -116,6 +134,9 @@ def log_prediction(
                 json.dumps(features, ensure_ascii=False) if features else None,
                 output_price,
                 error,
+                http_status,
+                duration_ms,
+                model_version,
             ),
         )
         conn.commit()
@@ -136,7 +157,8 @@ def get_dashboard_data(limit: int = 100) -> tuple[list[dict], dict]:
 
         rows = conn.execute(
             """
-            SELECT id, timestamp, model, status, raw_input, features, prediction, error
+            SELECT id, timestamp, model, status, raw_input, features, prediction, error,
+                   http_status, duration_ms, model_version
             FROM prediction_logs
             ORDER BY id DESC
             LIMIT ?
@@ -144,28 +166,49 @@ def get_dashboard_data(limit: int = 100) -> tuple[list[dict], dict]:
             (limit,),
         ).fetchall()
 
-    records = []
-    for r in rows:
-        records.append({
-            "id": r["id"],
-            "timestamp": r["timestamp"],
-            "model": r["model"],
-            "status": r["status"],
-            "raw_input": json.loads(r["raw_input"]) if r["raw_input"] else {},
-            "features": json.loads(r["features"]) if r["features"] else None,
-            "prediction": r["prediction"],
-            "error": r["error"],
-        })
+    records = [dict(row) for row in rows]
+    for record in records:
+        record["raw_input"] = json.loads(record["raw_input"]) if record["raw_input"] else {}
+        record["features"] = json.loads(record["features"]) if record["features"] else None
 
     stats = {
         "total": stats_row["total"] or 0,
         "ok_count": stats_row["ok_count"] or 0,
         "avg_price": stats_row["avg_price"] or 0,
+        **monitoring.request_metrics(records),
     }
     return records, stats
 
 
 init_db()
+
+
+def finish_prediction(status_code: int):
+    prediction = g.pop("prediction_log", None)
+    if prediction is None:
+        return
+
+    status = "success" if status_code < 400 and prediction["output_price"] is not None else "error"
+    if status == "error" and "error" not in prediction:
+        prediction["error"] = f"HTTP {status_code}"
+
+    duration_ms = (perf_counter() - prediction.pop("started")) * 1_000
+    try:
+        log_prediction(**prediction, status=status, http_status=status_code, duration_ms=duration_ms)
+    except sqlite3.Error:
+        app.logger.exception("Не удалось записать метрики запроса")
+
+
+@app.after_request
+def record_prediction_response(response):
+    finish_prediction(response.status_code)
+    return response
+
+
+@app.teardown_request
+def record_unhandled_prediction_error(error):
+    if error is not None:
+        finish_prediction(500)
 
 
 # ----------------------------- Маршруты API -----------------------------
@@ -177,10 +220,14 @@ def index():
 @app.route("/api/numbers", methods=["POST"])
 @auth.login_required
 def process_numbers():
+    g.prediction_log = {"started": perf_counter(), "raw_input": {}, "features": None, "output_price": None}
     if app.config["predictor"] is None:
         app.config["predictor"] = prediction_models.get_predictor(app.config["model_name"])
 
+    predictor = app.config["predictor"]
+    g.prediction_log["model_version"] = getattr(predictor, "model_version", None)
     data = request.get_json()
+    g.prediction_log["raw_input"] = data or {}
     app.logger.info(f"Request data: {data}")
 
     try:
@@ -192,7 +239,7 @@ def process_numbers():
         first_floor = int(data["floor"]) == 1
         last_floor = int(data["floor"]) == floors_count
     except (ValueError, KeyError, TypeError) as exc:
-        log_prediction(raw_input=data or {}, features=None, output_price=None, status="error", error=str(exc))
+        g.prediction_log["error"] = str(exc)
         return {"status": "error", "data": "Ошибка парсинга данных"}
 
     features = {
@@ -204,18 +251,19 @@ def process_numbers():
         "first_floor": first_floor,
         "last_floor": last_floor,
     }
+    g.prediction_log["features"] = features
     row = [features[name] for name in prediction_models.FEATURES]
 
     try:
-        price = app.config["predictor"]([row])[0]
+        price = predictor([row])[0]
         price = int(price)
     except NotImplementedError as exc:
         app.logger.error(f"Model error: {exc}")
-        log_prediction(raw_input=data, features=features, output_price=None, status="error", error=str(exc))
+        g.prediction_log["error"] = str(exc)
         return {"status": "error", "data": str(exc)}, 501
 
     app.logger.info(f"Prediction: {price} | Features: {features}")
-    log_prediction(raw_input=data, features=features, output_price=price, status="success")
+    g.prediction_log["output_price"] = price
 
     return {"status": "success", "data": price}
 
@@ -223,12 +271,22 @@ def process_numbers():
 @app.route("/dashboard")
 def dashboard():
     records, stats = get_dashboard_data(limit=100)
+    predictor = app.config["predictor"]
+    model_version = getattr(predictor, "model_version", None)
+    reference = getattr(predictor, "monitoring_reference", None)
+    observed = monitoring.feature_distribution(
+        record["features"] for record in records
+        if model_version and record["model_version"] == model_version and record["status"] == "success"
+    )
     return render_template(
         "dash.html",
         records=records,
         stats=stats,
-        db_path=DB_PATH,
         active_model=app.config.get("model_name", MODEL_NAME),
+        model_version=model_version,
+        reference=reference,
+        observed=observed,
+        comparison=monitoring.compare_distributions(reference, observed),
     )
 
 

@@ -2,11 +2,12 @@
 <html lang="ru">
 <head>
   <meta charset="utf-8">
-  <title>Логи предсказаний модели (SQLite)</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Мониторинг модели</title>
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; margin: 24px; background: #f6f8fa; color: #24292f; }
     .header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; }
-    .cards { display: flex; gap: 16px; margin-bottom: 20px; }
+    .cards { display: flex; flex-wrap: wrap; gap: 16px; margin-bottom: 20px; }
     .card { background: #fff; padding: 14px 20px; border-radius: 8px; border: 1px solid #d0d7de; min-width: 160px; }
     .card .label { font-size: 12px; color: #57606a; }
     .card .val { font-size: 22px; font-weight: 600; margin-top: 4px; }
@@ -18,13 +19,16 @@
     .price { font-weight: 700; font-size: 14px; color: #0969da; white-space: nowrap; }
     code { background: #f6f8fa; padding: 2px 5px; border-radius: 4px; font-size: 12px; }
     .btn { background: #0969da; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; text-decoration: none; font-size: 13px; }
+    .distributions { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 16px; }
+    .note { color: #57606a; font-size: 13px; }
+    .scroll { overflow-x: auto; }
   </style>
 </head>
 <body>
   <div class="header">
     <div>
-      <h2 style="margin:0;">Дашборд логов модели</h2>
-      <div style="color:#57606a; font-size:13px;">БД: <code>{{ db_path }}</code> | Активная модель: <b>{{ active_model }}</b></div>
+      <h1 style="margin:0;">Мониторинг модели</h1>
+      <div class="note">Активная модель <b>{{ active_model }}</b>{% if model_version %} · {{ model_version }}{% endif %}</div>
     </div>
     <div>
       <a href="/dashboard" class="btn">Обновить</a>
@@ -47,13 +51,53 @@
     </div>
   </div>
 
-  <table>
+  <h2>Последние запросы</h2>
+  <p class="note">Из последних 100 записей измерены {{ stats.measured }} запросов.</p>
+  <div class="cards">
+    <div class="card">
+      <div class="label">p95 времени обработки</div>
+      <div class="val">{% if stats.p95 is not none %}{{ "%.1f"|format(stats.p95) }} мс{% else %}—{% endif %}</div>
+    </div>
+    <div class="card">
+      <div class="label">Доля HTTP 5xx</div>
+      <div class="val">{% if stats.http_5xx_pct is not none %}{{ "%.1f"|format(stats.http_5xx_pct) }}%{% else %}—{% endif %}</div>
+    </div>
+  </div>
+
+  <h2>Распределения входных признаков</h2>
+  {% if comparison %}
+  <p class="note">Объявлений в обучающей выборке — {{ reference.count }}. Успешных запросов к этой версии — {{ observed.count }}.</p>
+  <div class="distributions">
+    {% for item in comparison %}
+    <section>
+      <h3>{{ item.title }}</h3>
+      <p class="note">Расхождение распределений {{ "%.1f"|format(item.difference) }} п.п.</p>
+      <table>
+        <thead><tr><th>Группа</th><th>Обучение</th><th>Запросы</th></tr></thead>
+        <tbody>
+        {% for label, training, current in item.shares %}
+        <tr><td>{{ label }}</td><td>{{ "%.1f"|format(training) }}%</td><td>{{ "%.1f"|format(current) }}%</td></tr>
+        {% endfor %}
+        </tbody>
+      </table>
+    </section>
+    {% endfor %}
+  </div>
+  {% elif reference %}
+  <p class="note">Отправьте успешный запрос к этой версии модели, чтобы сравнить распределения.</p>
+  {% else %}
+  <p class="note">Для сравнения нужна версия MLflow с распределениями обучающей выборки.</p>
+  {% endif %}
+
+  <h2>Журнал прогнозов</h2>
+  <div class="scroll"><table>
     <thead>
       <tr>
         <th>#</th>
         <th>Время</th>
         <th>Модель</th>
         <th>Статус</th>
+        <th>Время, мс</th>
         <th>Вход (сырой запрос)</th>
         <th>Фичи на входе модели</th>
         <th>Выход модели</th>
@@ -64,14 +108,16 @@
       <tr>
         <td style="color:#57606a;">{{ r.id }}</td>
         <td style="white-space:nowrap;">{{ r.timestamp }}</td>
-        <td><code>{{ r.model }}</code></td>
+        <td><code>{{ r.model }}</code>{% if r.model_version %}<div>{{ r.model_version }}</div>{% endif %}</td>
         <td>
           {% if r.status == "success" %}
             <span class="badge-ok">OK</span>
           {% else %}
             <span class="badge-err">ERROR</span>
           {% endif %}
+          {% if r.http_status is not none %}<div>HTTP {{ r.http_status }}</div>{% endif %}
         </td>
+        <td>{% if r.duration_ms is not none %}{{ "%.1f"|format(r.duration_ms) }}{% else %}—{% endif %}</td>
         <td><code>{{ r.raw_input }}</code></td>
         <td>
           {% if r.features %}
@@ -92,12 +138,12 @@
       </tr>
       {% else %}
       <tr>
-        <td colspan="7" style="text-align:center; padding:24px; color:#57606a;">
+        <td colspan="8" style="text-align:center; padding:24px; color:#57606a;">
           Логов пока нет. Отправьте хотя бы один запрос на <code>/api/numbers</code>.
         </td>
       </tr>
       {% endfor %}
     </tbody>
-  </table>
+  </table></div>
 </body>
 </html>

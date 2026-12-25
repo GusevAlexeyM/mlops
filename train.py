@@ -22,6 +22,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 from preprocess import main as preprocess_data
+from service.monitoring import REFERENCE_ARTIFACT, feature_distribution
 from service.predict import FEATURES, baseline_const
 
 TARGET_COL = "price"
@@ -220,6 +221,7 @@ def train():
         mlflow.log_metrics({f"train_{k}": v for k, v in train_metrics.items()})
         mlflow.log_metrics({f"test_{k}": v for k, v in test_metrics.items()})
         mlflow.log_metrics({**baseline_metrics, **cv_metrics})
+        mlflow.log_dict(feature_distribution(X_train.to_dict("records")), REFERENCE_ARTIFACT)
 
         print("\nМетрики на train:", train_metrics)
         print("Метрики на test: ", test_metrics)

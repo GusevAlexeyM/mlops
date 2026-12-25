@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import sys
 import numpy as np
 import pandas as pd
@@ -41,9 +42,9 @@ def client(tmp_path, monkeypatch):
         df = pd.DataFrame(X, columns=prediction_models.FEATURES)
         return reg.predict(df)
 
-    flask_app.app.config["predictor"] = test_predictor
-    flask_app.app.config["model_name"] = "ci_ridge_model"
-    flask_app.app.config["TESTING"] = True
+    monkeypatch.setitem(flask_app.app.config, "predictor", test_predictor)
+    monkeypatch.setitem(flask_app.app.config, "model_name", "ci_ridge_model")
+    monkeypatch.setitem(flask_app.app.config, "TESTING", True)
 
     with flask_app.app.test_client() as test_client:
         yield test_client
@@ -91,3 +92,54 @@ def test_api_predict_and_sqlite_logging(client):
     dash_resp = client.get("/dashboard")
     assert dash_resp.status_code == 200
     assert "ci_ridge_model" in dash_resp.get_data(as_text=True)
+
+
+def test_monitoring_uses_http_status_and_active_model_version(client, monkeypatch):
+    payload = {"area": 56.0, "total_floors": 9, "rooms": 2, "floor": 5}
+    headers = {"Authorization": "Bearer test-ci-token"}
+    ticks = iter([0.0, 0.01, 1.0, 1.03, 2.0, 2.05])
+    monkeypatch.setattr(flask_app, "perf_counter", lambda: next(ticks))
+    predictor = flask_app.app.config["predictor"]
+    predictor.model_version = "LinReg v1"
+    predictor.monitoring_reference = {"count": 2, "area": [2, 0, 0, 0], "rooms": [0, 2, 0, 0]}
+
+    assert client.post("/api/numbers", json=payload, headers=headers).status_code == 200
+    assert client.post("/api/numbers", data="invalid", headers=headers).status_code == 415
+
+    def broken_predictor(_rows):
+        raise RuntimeError("prediction failed")
+
+    broken_predictor.model_version = predictor.model_version
+    broken_predictor.monitoring_reference = predictor.monitoring_reference
+    monkeypatch.setitem(flask_app.app.config, "predictor", broken_predictor)
+    monkeypatch.setitem(flask_app.app.config, "PROPAGATE_EXCEPTIONS", False)
+    assert client.post("/api/numbers", json=payload, headers=headers).status_code == 500
+
+    records, stats = flask_app.get_dashboard_data()
+    assert [record["http_status"] for record in records] == [500, 415, 200]
+    assert stats["p95"] == pytest.approx(50)
+    assert stats["http_5xx_pct"] == pytest.approx(100 / 3)
+    dashboard = client.get("/dashboard").get_data(as_text=True)
+    assert "50.0 мс" in dashboard and "33.3%" in dashboard and "100.0 п.п." in dashboard
+    assert "Объявлений в обучающей выборке — 2. Успешных запросов к этой версии — 1." in dashboard
+
+
+def test_monitoring_migrates_existing_log_database(tmp_path, monkeypatch):
+    db_path = str(tmp_path / "legacy.db")
+    monkeypatch.setattr(flask_app, "DB_PATH", db_path)
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE prediction_logs (
+                id INTEGER PRIMARY KEY, timestamp TEXT, model TEXT, status TEXT,
+                raw_input TEXT, features TEXT, prediction INTEGER, error TEXT
+            );
+            INSERT INTO prediction_logs
+            VALUES (1, '2026-01-01', 'baseline', 'success', '{}', NULL, 10000000, NULL);
+        """)
+
+    flask_app.init_db()
+    flask_app.init_db()
+    records, stats = flask_app.get_dashboard_data()
+    assert stats["total"] == 1 and stats["ok_count"] == 1
+    assert stats["measured"] == 0 and stats["p95"] is None and stats["http_5xx_pct"] is None
+    assert records[0]["prediction"] == 10_000_000 and records[0]["model_version"] is None
