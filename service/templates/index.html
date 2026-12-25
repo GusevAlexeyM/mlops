@@ -48,14 +48,80 @@
             <input type="number" id="num2" placeholder="Количество комнат" required>
             <input type="number" id="num3" placeholder="Этажей в доме" required>
             <input type="number" id="num4" placeholder="Этаж квартиры" required>
-            <input id="token" placeholder="Секретный токен" required>
+            <input id="token" type="password" placeholder="Секретный токен" required>
             <button type="button" onclick="submitForm()">Отправить</button>
         </form>
         <div id="response"></div>
-        <div><a href="dashboard"> Dashboard </a></div>
+        <div><a href="dashboard">Мониторинг</a></div>
+        <h2>Чат о недвижимости</h2>
+        <div id="conversation" role="log" style="white-space:pre-wrap; overflow-wrap:anywhere"></div>
+        <form id="chatForm">
+            <label for="question">Вопрос помощнику</label>
+            <textarea id="question" maxlength="2000" rows="3" required style="width:100%"></textarea>
+            <button type="submit">Отправить вопрос</button>
+            <button type="button" id="clearChat">Очистить чат</button>
+        </form>
+        <p id="chatStatus" role="status"></p>
     </div>
 
     <script>
+        const chatForm = document.getElementById('chatForm');
+        const conversation = document.getElementById('conversation');
+        const question = document.getElementById('question');
+        const chatStatus = document.getElementById('chatStatus');
+        let history = [];
+
+        function showMessage(label, content) {
+            const line = document.createElement('p');
+            line.textContent = label + ' — ' + content;
+            conversation.appendChild(line);
+        }
+
+        document.getElementById('clearChat').onclick = () => {
+            history = [];
+            conversation.replaceChildren();
+            chatStatus.textContent = '';
+        };
+
+        chatForm.onsubmit = async event => {
+            event.preventDefault();
+            const token = document.getElementById('token').value;
+            const content = question.value.trim();
+            if (!token || !content) {
+                chatStatus.textContent = 'Укажите токен и введите вопрос.';
+                return;
+            }
+            const message = {role: 'user', content};
+            const controls = Array.from(chatForm.elements);
+            controls.forEach(control => control.disabled = true);
+            chatStatus.textContent = 'Готовлю ответ…';
+            try {
+                const response = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json', 'Authorization': 'Bearer ' + token},
+                    body: JSON.stringify({messages: [...history.slice(-10), message]})
+                });
+                if (response.status === 401) {
+                    chatStatus.textContent = 'Проверьте токен.';
+                    return;
+                }
+                const result = await response.json();
+                if (!response.ok) {
+                    chatStatus.textContent = result.error;
+                    return;
+                }
+                showMessage('Вы', content);
+                showMessage('Помощник', result.reply);
+                history = [...history.slice(-10), message, {role: 'assistant', content: result.reply}];
+                question.value = '';
+                chatStatus.textContent = '';
+            } catch {
+                chatStatus.textContent = 'Ошибка соединения с сервисом.';
+            } finally {
+                controls.forEach(control => control.disabled = false);
+            }
+        };
+
         function submitForm() {
             const num1 = document.getElementById('num1').value;
             const num2 = document.getElementById('num2').value;
@@ -101,5 +167,4 @@
         }
     </script>
 </body>
-</head>
 </html>
