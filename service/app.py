@@ -7,6 +7,8 @@ from logging.config import dictConfig
 from time import perf_counter
 
 from flask import Flask, g, render_template, request
+from httpx import HTTPError
+from ollama import ResponseError
 
 dictConfig(
     {
@@ -56,9 +58,10 @@ def verify_token(token):
 
 
 try:
-    from . import monitoring
+    from . import chat, monitoring
     from . import predict as prediction_models
 except ImportError:
+    import chat
     import monitoring
     import predict as prediction_models
 
@@ -215,6 +218,27 @@ def record_unhandled_prediction_error(error):
 @app.route("/")
 def index():
     return render_template("index.html")
+
+
+@app.post("/api/chat")
+@auth.login_required
+def ask_chat():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return {"error": "Ожидается JSON с полем messages."}, 400
+
+    try:
+        reply = chat.answer(
+            payload.get("messages"),
+            model=config.get("OLLAMA_MODEL", "qwen2.5:1.5b"),
+            url=config.get("OLLAMA_URL", "http://127.0.0.1:11434"),
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}, 400
+    except (HTTPError, ResponseError, ConnectionError, RuntimeError):
+        app.logger.exception("Ошибка генерации ответа Ollama")
+        return {"error": "Чат временно недоступен. Проверьте Ollama и выбранную модель."}, 503
+    return {"reply": reply}
 
 
 @app.route("/api/numbers", methods=["POST"])

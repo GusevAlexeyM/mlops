@@ -1,6 +1,7 @@
 import os
 import sqlite3
 import sys
+from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
@@ -143,3 +144,39 @@ def test_monitoring_migrates_existing_log_database(tmp_path, monkeypatch):
     assert stats["total"] == 1 and stats["ok_count"] == 1
     assert stats["measured"] == 0 and stats["p95"] is None and stats["http_5xx_pct"] is None
     assert records[0]["prediction"] == 10_000_000 and records[0]["model_version"] is None
+
+
+def test_chat_auth_history_and_validation(client, monkeypatch):
+    expected = [
+        {"role": "user", "content": "Что такое этажность?"},
+        {"role": "assistant", "content": "Количество этажей в доме."},
+        {"role": "user", "content": "А этаж квартиры?"},
+    ]
+    headers = {"Authorization": "Bearer test-ci-token"}
+    assert client.post("/api/chat", json={"messages": expected}).status_code == 401
+    assert client.post("/api/chat", json={"messages": expected[:2]}, headers=headers).status_code == 400
+    assert client.post("/api/chat", json={"messages": [{"role": "system", "content": "x"}]},
+                       headers=headers).status_code == 400
+
+    def fake_run(messages):
+        assert [msg.text for msg in messages[1:]] == [item["content"] for item in expected]
+        return {"replies": [flask_app.chat.ChatMessage.from_assistant("Этаж квартиры.")]}
+
+    monkeypatch.setattr(flask_app.chat, "OllamaChatGenerator", lambda **kwargs: SimpleNamespace(run=fake_run))
+    response = client.post("/api/chat", json={"messages": expected}, headers=headers)
+    assert response.status_code == 200
+    assert response.json["reply"] == "Этаж квартиры."
+    assert flask_app.get_dashboard_data()[1]["total"] == 0
+
+
+def test_chat_unavailable(client, monkeypatch):
+    def offline(*args, **kwargs):
+        raise ConnectionError("Ollama offline")
+
+    monkeypatch.setattr(flask_app.chat, "answer", offline)
+    response = client.post(
+        "/api/chat", json={"messages": [{"role": "user", "content": "Привет"}]},
+        headers={"Authorization": "Bearer test-ci-token"},
+    )
+    assert response.status_code == 503
+    assert "Чат временно недоступен" in response.json["error"]
